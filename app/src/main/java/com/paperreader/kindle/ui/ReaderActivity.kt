@@ -24,6 +24,7 @@ import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
@@ -45,6 +46,8 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.paperreader.kindle.R
 import com.paperreader.kindle.data.LibraryDatabase
+import com.paperreader.kindle.data.ProgressSnapshot
+import com.paperreader.kindle.data.ReadingProgressWriteQueue
 import com.paperreader.kindle.databinding.ActivityReaderBinding
 import com.paperreader.kindle.drive.DriveApiClient
 import com.paperreader.kindle.drive.DriveAuthManager
@@ -91,6 +94,7 @@ class ReaderActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityReaderBinding
     private lateinit var db: LibraryDatabase
+    private lateinit var progressWriteQueue: ReadingProgressWriteQueue
     private lateinit var settings: ReaderSettings
 
     private var book: Book? = null
@@ -98,6 +102,8 @@ class ReaderActivity : AppCompatActivity() {
     private var chapters: List<EpubChapter> = emptyList()
     private var chapterPlainSnippets: List<String> = emptyList()
     private val chapterPlainCache = LruCache<Int, String>(8)
+    private val chapterRawHtmlCache = LruCache<Pair<Long, Int>, String>(3)
+    private var chapterPreloadJob: Job? = null
     private var epubPaginator: EpubBookPaginator? = null
     private var pendingSeekGlobalPage: Int? = null
     private var epubChapterLoadJob: Job? = null
@@ -106,6 +112,11 @@ class ReaderActivity : AppCompatActivity() {
     private var pendingSearchJump: Pair<String, Int>? = null
     private val gridThumbJobs = mutableListOf<Job>()
     private val gridTextJobs = mutableListOf<Job>()
+    private val bookmarkDbExecutor = Executors.newSingleThreadExecutor()
+    private var bookmarkCacheBookId = -1L
+    private val bookmarkedPositions = HashSet<Pair<Int, Int>>()
+    private var bookmarkLoadSeq = 0L
+    private var bookmarkLoadJob: Job? = null
 
     private var currentChapterIndex = 0
     private var currentPageIndex = 0
@@ -170,6 +181,12 @@ class ReaderActivity : AppCompatActivity() {
     private var activeAaTab = AaTab.THEMES
     private var isFontFamilySubOpen = false
     private var isTouchscreenDisabled = false
+    private var webTouchSawMultiTouch = false
+    private var webTouchWasCancelled = false
+    private var webTouchHadSelectionOnDown = false
+    private var webTouchDownTimeMs = 0L
+    @Volatile
+    private var webTouchStartedOnInteractive = false
 
     private var selectedText = ""
     private var lastNonEmptySelectedText = ""
@@ -182,6 +199,7 @@ class ReaderActivity : AppCompatActivity() {
     private val notebookLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        book?.id?.let { refreshBookmarkCacheAsync(it) }
         if (result.resultCode == RESULT_OK && result.data != null) {
             val chap = result.data!!.getIntExtra(NotebookActivity.EXTRA_JUMP_CHAPTER, -1)
             val page = result.data!!.getIntExtra(NotebookActivity.EXTRA_JUMP_PAGE, 0)
@@ -244,6 +262,32 @@ class ReaderActivity : AppCompatActivity() {
         LocaleHelper.localizeViewTree(binding.root)
 
         db = LibraryDatabase.getInstance(this)
+        progressWriteQueue = ReadingProgressWriteQueue(
+            writer = { snap ->
+                db.updateReadingProgress(
+                    bookId = snap.bookId,
+                    chapterIndex = snap.chapterIndex,
+                    pageIndex = snap.pageIndex,
+                    totalPages = snap.totalPages,
+                    progress = snap.progress,
+                    markFinished = snap.markFinished
+                )
+            },
+            onError = { _, e ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(
+                            this,
+                            tr(
+                                "Okuma konumu kaydedilemedi: ${e.message}",
+                                "Failed to save reading progress: ${e.message}"
+                            ),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        )
         settings = ReaderSettings.load(this)
         isPdfScrollMode = ReaderSettings.isPdfVerticalScroll(this)
         isStylusModeActive = intent.getBooleanExtra(EXTRA_FORCE_STYLUS_MODE, false) ||
@@ -296,12 +340,22 @@ class ReaderActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         epubChapterLoadJob?.cancel()
+        chapterPreloadJob?.cancel()
+        bookmarkLoadJob?.cancel()
         inBookSearchJob?.cancel()
         cancelGridJobs()
+        chapterRawHtmlCache.evictAll()
         saveCurrentProgress()
         closePdf()
         flushPendingInkWrites(1500L)
         pdfInkSaveExecutor.shutdown()
+        if (::progressWriteQueue.isInitialized) {
+            progressWriteQueue.shutdown(1500L)
+        }
+        runCatching {
+            bookmarkDbExecutor.submit {}.get(1500L, TimeUnit.MILLISECONDS)
+        }
+        bookmarkDbExecutor.shutdown()
         pdfRenderDispatcher.close()
         pdfRenderExecutor.shutdownNow()
         binding.readerWebView.destroy()
@@ -1245,11 +1299,28 @@ class ReaderActivity : AppCompatActivity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun setupListeners() {
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
                 if (isTouchscreenDisabled) return true
-                if (selectedText.isNotEmpty()) {
+                if (selectedText.isNotEmpty() || webTouchHadSelectionOnDown) {
                     clearAnySelection()
                     return true
+                }
+                val hitType = binding.readerWebView.hitTestResult?.type
+                val isAnchorHit = hitType == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                    hitType == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                val heldMs = (e.eventTime - webTouchDownTimeMs).coerceAtLeast(0L)
+                val longPressTimeout = ViewConfiguration.getLongPressTimeout()
+                if (!shouldTriggerSingleTap(
+                        isTouchscreenDisabled = isTouchscreenDisabled,
+                        sawMultiTouch = webTouchSawMultiTouch,
+                        wasCancelled = webTouchWasCancelled,
+                        startedOnInteractive = webTouchStartedOnInteractive,
+                        isAnchorHit = isAnchorHit,
+                        heldDurationMs = heldMs,
+                        longPressTimeoutMs = longPressTimeout
+                    )
+                ) {
+                    return false
                 }
                 val width = binding.readerContentArea.width.coerceAtLeast(1)
                 handleTap(e.x, width)
@@ -1262,7 +1333,9 @@ class ReaderActivity : AppCompatActivity() {
                 velocityX: Float,
                 velocityY: Float
             ): Boolean {
-                if (isTouchscreenDisabled || selectedText.isNotEmpty() || e1 == null) return false
+                if (isTouchscreenDisabled || webTouchSawMultiTouch || webTouchWasCancelled || selectedText.isNotEmpty() || e1 == null) {
+                    return false
+                }
                 val dx = e2.x - e1.x
                 val dy = e2.y - e1.y
                 if (abs(dx) > 90 && abs(dx) > abs(dy) * 1.4f) {
@@ -1271,11 +1344,33 @@ class ReaderActivity : AppCompatActivity() {
                 }
                 return false
             }
-        })
+        }).apply {
+            setIsLongpressEnabled(true)
+            setOnDoubleTapListener(null)
+        }
 
         binding.readerWebView.setOnTouchListener { _, event ->
+            if (isTouchscreenDisabled) return@setOnTouchListener true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    webTouchSawMultiTouch = event.pointerCount > 1
+                    webTouchWasCancelled = false
+                    webTouchStartedOnInteractive = false
+                    webTouchHadSelectionOnDown = selectedText.isNotEmpty()
+                    webTouchDownTimeMs = event.eventTime
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    webTouchSawMultiTouch = true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    webTouchWasCancelled = true
+                }
+            }
+            if (event.pointerCount > 1) {
+                webTouchSawMultiTouch = true
+            }
             gestureDetector.onTouchEvent(event)
-            isTouchscreenDisabled
+            false
         }
 
         binding.kindleFooter.setOnClickListener {
@@ -1529,6 +1624,9 @@ class ReaderActivity : AppCompatActivity() {
 
         val rows = mutableListOf<TocRow>()
         if (mode == 1) {
+            if (!bookmarkDbExecutor.isShutdown) {
+                runCatching { bookmarkDbExecutor.submit {}.get(300L, TimeUnit.MILLISECONDS) }
+            }
             val bms = db.getBookmarks(currentBook.id)
             if (bms.isEmpty()) {
                 rows.add(TocRow(tr("Henüz yer imi eklenmedi", "No bookmarks yet"), "", false) {})
@@ -1922,8 +2020,32 @@ class ReaderActivity : AppCompatActivity() {
         }
     }
 
+    private fun preloadAdjacentEpubChapters(targetBookId: Long, activeChapterIdx: Int) {
+        chapterPreloadJob?.cancel()
+        val dir = epubDir ?: return
+        val targets = adjacentChaptersToPreload(activeChapterIdx, chapters.size)
+        if (targets.isEmpty()) return
+        val chaptersSnapshot = chapters
+        chapterPreloadJob = lifecycleScope.launch(Dispatchers.IO) {
+            for (idx in targets) {
+                val ch = chaptersSnapshot.getOrNull(idx) ?: continue
+                val key = targetBookId to idx
+                if (chapterRawHtmlCache.get(key) != null) continue
+                val cf = File(dir, ch.href)
+                if (cf.exists() && cf.isFile && cf.length() <= MAX_PRELOAD_CHAPTER_BYTES) {
+                    val raw = runCatching { cf.readText(Charsets.UTF_8) }.getOrNull()
+                    if (raw != null && book?.id == targetBookId) {
+                        chapterRawHtmlCache.put(key, raw)
+                    }
+                }
+            }
+        }
+    }
+
     private fun loadTargetBook() {
         hasValidBookLayout = false
+        chapterPreloadJob?.cancel()
+        chapterRawHtmlCache.evictAll()
         chapterPlainCache.evictAll()
         val bookId = intent.getLongExtra(EXTRA_BOOK_ID, -1L)
         lifecycleScope.launch {
@@ -1940,6 +2062,7 @@ class ReaderActivity : AppCompatActivity() {
                 return@launch
             }
             book = loaded
+            refreshBookmarkCacheAsync(loaded.id)
             binding.hudBookTitle.text = if (loaded.author.isNotBlank() && !loaded.title.contains(loaded.author, true)) {
                 "${loaded.author} - ${loaded.title}"
             } else {
@@ -1958,6 +2081,8 @@ class ReaderActivity : AppCompatActivity() {
 
     private fun openEpub(loaded: Book) {
         hasValidBookLayout = false
+        chapterPreloadJob?.cancel()
+        chapterRawHtmlCache.evictAll()
         chapterPlainCache.evictAll()
         binding.btnDisplaySettings.text = "Aa"
         binding.readerWebView.visibility = View.VISIBLE
@@ -2012,6 +2137,8 @@ class ReaderActivity : AppCompatActivity() {
     private fun loadEpubChapter(chapterIdx: Int) {
         val dir = epubDir ?: return
         val chapter = chapters.getOrNull(chapterIdx) ?: return
+        val currentBookId = book?.id ?: -1L
+        hasValidBookLayout = false
         epubChapterLoadJob?.cancel()
         currentChapterIndex = chapterIdx
         val seq = ++webDocLoadSeq
@@ -2020,8 +2147,16 @@ class ReaderActivity : AppCompatActivity() {
         val baseUrl = "file://${chapterFile.parentFile?.absolutePath ?: dir.absolutePath}/"
         epubChapterLoadJob = lifecycleScope.launch {
             val injected = withContext(Dispatchers.IO) {
-                if (!chapterFile.exists()) null
-                else injectKindleStyleAndPagination(chapterFile.readText(Charsets.UTF_8), docSeq = seq)
+                val cacheKey = currentBookId to chapterIdx
+                val rawHtml = chapterRawHtmlCache.get(cacheKey) ?: run {
+                    if (!chapterFile.exists()) return@withContext null
+                    val loaded = chapterFile.readText(Charsets.UTF_8)
+                    if (chapterFile.length() <= MAX_PRELOAD_CHAPTER_BYTES) {
+                        chapterRawHtmlCache.put(cacheKey, loaded)
+                    }
+                    loaded
+                }
+                injectKindleStyleAndPagination(rawHtml, docSeq = seq)
             }
             if (injected == null) {
                 Toast.makeText(this@ReaderActivity, "Bölüm yüklenemedi", Toast.LENGTH_SHORT).show()
@@ -2031,11 +2166,14 @@ class ReaderActivity : AppCompatActivity() {
             binding.readerWebView.loadDataWithBaseURL(baseUrl, injected, "text/html", "UTF-8", null)
             updateHudInfo()
             updateBookmarkIcon()
+            preloadAdjacentEpubChapters(currentBookId, chapterIdx)
         }
     }
 
     private fun openTxt(loaded: Book) {
         hasValidBookLayout = false
+        chapterPreloadJob?.cancel()
+        chapterRawHtmlCache.evictAll()
         chapterPlainCache.evictAll()
         binding.btnDisplaySettings.text = "Aa"
         binding.readerWebView.visibility = View.VISIBLE
@@ -2416,18 +2554,18 @@ class ReaderActivity : AppCompatActivity() {
         } else {
             val chapterTitle = chapters.getOrNull(currentChapterIndex)?.title ?: currentBook.title
             val paginator = epubPaginator
-            val totalBookPages = paginator?.totalBookPages() ?: currentChapterPageCount.coerceAtLeast(1)
-            val globalPage = paginator?.toGlobalPageIndex(currentChapterIndex, currentPageIndex) ?: currentPageIndex
-            val overallPct = (paginator?.progressPercent(currentChapterIndex, currentPageIndex)
+            val snap = paginator?.snapshot(currentChapterIndex, currentPageIndex)
+            val totalBookPages = snap?.totalBookPages ?: currentChapterPageCount.coerceAtLeast(1)
+            val globalPage = snap?.globalPageIndex ?: currentPageIndex
+            val overallPct = (snap?.progressPercent
                 ?: (((globalPage + 1).toFloat() / totalBookPages) * 100f))
                 .roundToInt().coerceIn(0, 100)
             val pctStr = if (LocaleHelper.isEnglish(this)) "$overallPct%" else "%$overallPct"
 
-            val chapRemainingWords = paginator?.remainingWordsInChapter(currentChapterIndex, currentPageIndex)
+            val chapRemainingWords = snap?.remainingWordsInChapter
                 ?: (((currentChapterPageCount - currentPageIndex - 1).coerceAtLeast(0).toFloat() /
                     currentChapterPageCount.coerceAtLeast(1)) * chapterWordCount).roundToInt()
-            val bookRemainingWords = paginator?.remainingWordsInBook(currentChapterIndex, currentPageIndex)
-                ?: chapRemainingWords
+            val bookRemainingWords = snap?.remainingWordsInBook ?: chapRemainingWords
             val chapMinsLeft = (chapRemainingWords / 210f).roundToInt().coerceAtLeast(if (chapRemainingWords > 0) 1 else 0)
             val bookMinsLeft = (bookRemainingWords / 210f).roundToInt().coerceAtLeast(if (bookRemainingWords > 0) 1 else 0)
 
@@ -2466,14 +2604,15 @@ class ReaderActivity : AppCompatActivity() {
             isAtBookEnd = currentPageIndex >= pdfPageCount - 1
         } else {
             val paginator = epubPaginator ?: return
-            total = paginator.totalBookPages()
-            progress = paginator.progressPercent(currentChapterIndex, currentPageIndex)
+            val snap = paginator.snapshot(currentChapterIndex, currentPageIndex)
+            total = snap.totalBookPages
+            progress = snap.progressPercent
             isAtBookEnd = chapters.isNotEmpty() &&
                 currentChapterIndex == chapters.lastIndex &&
                 currentPageIndex >= currentChapterPageCount - 1
         }
         val clamped = progress.coerceIn(0f, 100f)
-        db.updateReadingProgress(
+        val snapshot = ProgressSnapshot(
             bookId = currentBook.id,
             chapterIndex = currentChapterIndex,
             pageIndex = currentPageIndex,
@@ -2482,12 +2621,13 @@ class ReaderActivity : AppCompatActivity() {
             markFinished = isAtBookEnd
         )
         book = currentBook.copy(
-            currentChapter = currentChapterIndex,
-            currentPage = currentPageIndex,
-            totalPages = total,
-            progress = clamped,
-            isFinished = currentBook.isFinished || isAtBookEnd
+            currentChapter = snapshot.chapterIndex,
+            currentPage = snapshot.pageIndex,
+            totalPages = snapshot.totalPages,
+            progress = snapshot.progress,
+            isFinished = currentBook.isFinished || snapshot.markFinished
         )
+        progressWriteQueue.enqueue(snapshot)
     }
 
     // --- Highlights, Notes, Dictionary, X-Ray, Quote Share ---
@@ -3077,37 +3217,110 @@ class ReaderActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshBookmarkCacheAsync(targetBookId: Long) {
+        bookmarkLoadJob?.cancel()
+        val seq = ++bookmarkLoadSeq
+        bookmarkLoadJob = lifecycleScope.launch {
+            val loadedPositions = withContext(Dispatchers.IO) {
+                runCatching {
+                    bookmarkDbExecutor.submit {}.get(500L, TimeUnit.MILLISECONDS)
+                }
+                db.getBookmarks(targetBookId).map { it.chapterIndex to it.pageIndex }.toHashSet()
+            }
+            if (shouldApplyBookmarkSnapshot(targetBookId, book?.id, seq, bookmarkLoadSeq)) {
+                bookmarkCacheBookId = targetBookId
+                bookmarkedPositions.clear()
+                bookmarkedPositions.addAll(loadedPositions)
+                updateBookmarkIcon()
+            }
+        }
+    }
+
     private fun toggleBookmark() {
         val currentBook = book ?: return
-        val existing = db.findBookmark(currentBook.id, currentChapterIndex, currentPageIndex)
-        if (existing != null) {
-            db.deleteBookmark(existing.id)
-            Toast.makeText(this, tr("Yer imi kaldırıldı", "Bookmark removed"), Toast.LENGTH_SHORT).show()
+        val targetBookId = currentBook.id
+        val chapIdx = currentChapterIndex
+        val pageIdx = currentPageIndex
+        val pos = chapIdx to pageIdx
+        val label = if (currentBook.format == BookFormat.PDF) {
+            "${tr("Sayfa", "Page")} ${pageIdx + 1}"
         } else {
-            val label = if (currentBook.format == BookFormat.PDF) {
-                "${tr("Sayfa", "Page")} ${currentPageIndex + 1}"
-            } else {
-                val chap = chapters.getOrNull(currentChapterIndex)?.title ?: "Bölüm ${currentChapterIndex + 1}"
-                val globalPageNum = (epubPaginator?.toGlobalPageIndex(currentChapterIndex, currentPageIndex)
-                    ?: currentPageIndex) + 1
-                "$chap · ${tr("Sayfa", "Page")} $globalPageNum"
-            }
-            db.addBookmark(
-                Bookmark(
-                    bookId = currentBook.id,
-                    chapterIndex = currentChapterIndex,
-                    pageIndex = currentPageIndex,
-                    label = label
-                )
-            )
-            Toast.makeText(this, tr("Yer imi eklendi", "Bookmark added"), Toast.LENGTH_SHORT).show()
+            val chap = chapters.getOrNull(chapIdx)?.title ?: "Bölüm ${chapIdx + 1}"
+            val globalPageNum = (epubPaginator?.toGlobalPageIndex(chapIdx, pageIdx)
+                ?: pageIdx) + 1
+            "$chap · ${tr("Sayfa", "Page")} $globalPageNum"
         }
-        updateBookmarkIcon()
+
+        val cacheReady = bookmarkCacheBookId == targetBookId
+        val optimisticAdd = if (cacheReady) pos !in bookmarkedPositions else null
+        if (optimisticAdd != null) {
+            if (optimisticAdd) {
+                bookmarkedPositions.add(pos)
+                Toast.makeText(this, tr("Yer imi eklendi", "Bookmark added"), Toast.LENGTH_SHORT).show()
+            } else {
+                bookmarkedPositions.remove(pos)
+                Toast.makeText(this, tr("Yer imi kaldırıldı", "Bookmark removed"), Toast.LENGTH_SHORT).show()
+            }
+            updateBookmarkIcon()
+        }
+
+        if (bookmarkDbExecutor.isShutdown) return
+        bookmarkDbExecutor.execute {
+            try {
+                val existing = db.findBookmark(targetBookId, chapIdx, pageIdx)
+                val added: Boolean
+                if (existing != null) {
+                    db.deleteBookmark(existing.id)
+                    added = false
+                } else {
+                    db.addBookmark(
+                        Bookmark(
+                            bookId = targetBookId,
+                            chapterIndex = chapIdx,
+                            pageIndex = pageIdx,
+                            label = label
+                        )
+                    )
+                    added = true
+                }
+                if (optimisticAdd == null) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && book?.id == targetBookId) {
+                            Toast.makeText(
+                                this,
+                                if (added) tr("Yer imi eklendi", "Bookmark added")
+                                else tr("Yer imi kaldırıldı", "Bookmark removed"),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            refreshBookmarkCacheAsync(targetBookId)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(
+                            this,
+                            tr("Yer imi kaydedilemedi: ${e.message}", "Failed to save bookmark: ${e.message}"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        if (book?.id == targetBookId) refreshBookmarkCacheAsync(targetBookId)
+                    }
+                }
+            }
+        }
     }
 
     private fun updateBookmarkIcon() {
         val currentBook = book ?: return
-        val bookmarked = db.findBookmark(currentBook.id, currentChapterIndex, currentPageIndex) != null
+        if (bookmarkCacheBookId != currentBook.id) {
+            binding.btnBookmark.setImageResource(R.drawable.ic_bookmark_outline)
+            if (bookmarkLoadJob?.isActive != true) {
+                refreshBookmarkCacheAsync(currentBook.id)
+            }
+            return
+        }
+        val bookmarked = (currentChapterIndex to currentPageIndex) in bookmarkedPositions
         binding.btnBookmark.setImageResource(
             if (bookmarked) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark_outline
         )
@@ -3498,6 +3711,25 @@ class ReaderActivity : AppCompatActivity() {
                         window.__prNotifyLayout(true);
                     });
                 }
+                document.addEventListener('touchstart', function(ev) {
+                    var target = ev.target;
+                    var interactive = false;
+                    while (target && target !== document.body) {
+                        if (target.nodeType === 1) {
+                            var tag = target.nodeName ? target.nodeName.toUpperCase() : "";
+                            if ((tag === "A" && target.getAttribute("href")) ||
+                                (tag === "MARK" && target.hasAttribute("data-hl-id")) ||
+                                (target.classList && target.classList.contains("pr-note-badge"))) {
+                                interactive = true;
+                                break;
+                            }
+                        }
+                        target = target.parentNode;
+                    }
+                    if (window.PaperReaderBridge && window.PaperReaderBridge.onInteractiveTouchDown) {
+                        window.PaperReaderBridge.onInteractiveTouchDown(interactive);
+                    }
+                }, { passive: true });
                 document.addEventListener('selectionchange', function() {
                     var sel = window.getSelection();
                     var txt = sel ? sel.toString().trim() : "";
@@ -3848,6 +4080,11 @@ class ReaderActivity : AppCompatActivity() {
 
     inner class PaperReaderBridge {
         @JavascriptInterface
+        fun onInteractiveTouchDown(isInteractive: Boolean) {
+            webTouchStartedOnInteractive = isInteractive
+        }
+
+        @JavascriptInterface
         fun onSelectionChanged(text: String) {
             runOnUiThread {
                 if (isTouchscreenDisabled) return@runOnUiThread
@@ -3914,11 +4151,41 @@ class ReaderActivity : AppCompatActivity() {
         const val EXTRA_FORCE_STYLUS_MODE = "extra_force_stylus_mode"
         private const val MAX_PDF_RENDER_HEIGHT = 2400
         private const val MAX_PDF_RENDER_PIXELS = 1600 * 2400
+        private const val MAX_PRELOAD_CHAPTER_BYTES = 1_048_576L
 
         private val VIEWPORT_META_REGEX = Regex(
             "<meta\\s+[^>]*name\\s*=\\s*[\"']viewport[\"'][^>]*>",
             RegexOption.IGNORE_CASE
         )
+
+        internal fun shouldTriggerSingleTap(
+            isTouchscreenDisabled: Boolean,
+            sawMultiTouch: Boolean,
+            wasCancelled: Boolean,
+            startedOnInteractive: Boolean,
+            isAnchorHit: Boolean,
+            heldDurationMs: Long,
+            longPressTimeoutMs: Int
+        ): Boolean {
+            if (isTouchscreenDisabled || sawMultiTouch || wasCancelled) return false
+            if (startedOnInteractive || isAnchorHit) return false
+            if (heldDurationMs >= longPressTimeoutMs) return false
+            return true
+        }
+
+        internal fun shouldApplyBookmarkSnapshot(
+            targetBookId: Long,
+            activeBookId: Long?,
+            resultSeq: Long,
+            currentSeq: Long
+        ): Boolean = activeBookId != null && targetBookId == activeBookId && resultSeq == currentSeq
+
+        internal fun adjacentChaptersToPreload(activeChapterIndex: Int, chapterCount: Int): List<Int> {
+            val out = ArrayList<Int>(2)
+            if (activeChapterIndex + 1 in 0 until chapterCount) out.add(activeChapterIndex + 1)
+            if (activeChapterIndex - 1 in 0 until chapterCount) out.add(activeChapterIndex - 1)
+            return out
+        }
 
         internal fun computePdfRenderSize(pageWidth: Int, pageHeight: Int, maxWidthPx: Int): Pair<Int, Int> {
             val clampedW = maxWidthPx.coerceIn(720, 1600)

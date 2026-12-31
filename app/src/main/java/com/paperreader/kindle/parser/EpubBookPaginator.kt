@@ -10,6 +10,14 @@ data class ChapterMetric(
     val previewSnippet: String = ""
 )
 
+data class PageMetricsSnapshot(
+    val totalBookPages: Int,
+    val globalPageIndex: Int,
+    val progressPercent: Float,
+    val remainingWordsInChapter: Int,
+    val remainingWordsInBook: Int
+)
+
 /**
  * Pure Kotlin book-wide page map for reflowable EPUB/TXT books.
  * Combines lightweight per-chapter text/image metrics with real WebView measurements
@@ -23,17 +31,44 @@ class EpubBookPaginator(
 ) {
     private val measuredPages = IntArray(metrics.size) { 0 }
     private val measuredWords = IntArray(metrics.size) { -1 }
+    private val cachedPageCounts = IntArray(metrics.size)
+    private val prefixPages = IntArray(metrics.size + 1)
+    private val prefixWords = IntArray(metrics.size + 1)
     private var calibratedCharsPerPage: Double =
         estimateInitialCharsPerPage(initialFontSizeSp, initialLineHeight, initialMarginPx)
+
+    init {
+        rebuildPrefixCache()
+    }
 
     private fun effectiveWeight(index: Int): Int {
         val m = metrics.getOrNull(index) ?: return 1
         return maxOf(1, m.textChars + m.imageCount * IMAGE_CHAR_WEIGHT)
     }
 
+    private fun computeChapterPageCount(index: Int): Int {
+        val measured = measuredPages[index]
+        if (measured > 0) return measured
+        val m = metrics[index]
+        if (m.textChars == 0 && m.imageCount == 0) return 1
+        return ceil(effectiveWeight(index) / calibratedCharsPerPage).toInt().coerceAtLeast(1)
+    }
+
+    private fun rebuildPrefixCache() {
+        prefixPages[0] = 0
+        prefixWords[0] = 0
+        for (i in metrics.indices) {
+            val pages = computeChapterPageCount(i)
+            cachedPageCounts[i] = pages
+            prefixPages[i + 1] = prefixPages[i] + pages
+            prefixWords[i + 1] = prefixWords[i] + chapterWordCount(i)
+        }
+    }
+
     fun resetMeasurements(fontSizeSp: Int, lineHeight: Float, marginPx: Int) {
         measuredPages.fill(0)
         calibratedCharsPerPage = estimateInitialCharsPerPage(fontSizeSp, lineHeight, marginPx)
+        rebuildPrefixCache()
     }
 
     fun recordMeasuredChapter(chapterIndex: Int, actualPages: Int, actualWords: Int = -1) {
@@ -61,55 +96,47 @@ class EpubBookPaginator(
                 calibratedCharsPerPage = w.coerceIn(250.0, 6000.0)
             }
         }
+        rebuildPrefixCache()
     }
 
     fun chapterPageCount(chapterIndex: Int): Int {
         if (chapterIndex !in metrics.indices) return 1
-        val measured = measuredPages[chapterIndex]
-        if (measured > 0) return measured
-        val m = metrics[chapterIndex]
-        if (m.textChars == 0 && m.imageCount == 0) return 1
-        return ceil(effectiveWeight(chapterIndex) / calibratedCharsPerPage).toInt().coerceAtLeast(1)
+        return cachedPageCounts[chapterIndex]
     }
 
     fun totalBookPages(): Int {
         if (metrics.isEmpty()) return 1
-        var total = 0
-        for (i in metrics.indices) {
-            total += chapterPageCount(i)
-        }
-        return total.coerceAtLeast(1)
+        return prefixPages[metrics.size].coerceAtLeast(1)
     }
 
     fun chapterStartBookPage(chapterIndex: Int): Int {
-        val upper = chapterIndex.coerceIn(0, metrics.size)
-        var start = 0
-        for (i in 0 until upper) {
-            start += chapterPageCount(i)
-        }
-        return start
+        return prefixPages[chapterIndex.coerceIn(0, metrics.size)]
     }
 
     fun toGlobalPageIndex(chapterIndex: Int, pageInChapter: Int): Int {
         if (metrics.isEmpty()) return 0
         val safeChapter = chapterIndex.coerceIn(0, metrics.lastIndex)
-        val safePage = pageInChapter.coerceIn(0, (chapterPageCount(safeChapter) - 1).coerceAtLeast(0))
-        return (chapterStartBookPage(safeChapter) + safePage).coerceIn(0, totalBookPages() - 1)
+        val safePage = pageInChapter.coerceIn(0, (cachedPageCounts[safeChapter] - 1).coerceAtLeast(0))
+        return (prefixPages[safeChapter] + safePage).coerceIn(0, totalBookPages() - 1)
     }
 
     fun fromGlobalPageIndex(globalPageIndex: Int): Pair<Int, Int> {
         if (metrics.isEmpty()) return 0 to 0
         val target = globalPageIndex.coerceIn(0, totalBookPages() - 1)
-        var offset = 0
-        for (i in metrics.indices) {
-            val count = chapterPageCount(i)
-            if (target < offset + count) {
-                return i to (target - offset)
+        var lo = 0
+        var hi = metrics.lastIndex
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val start = prefixPages[mid]
+            val end = prefixPages[mid + 1]
+            when {
+                target < start -> hi = mid - 1
+                target >= end -> lo = mid + 1
+                else -> return mid to (target - start)
             }
-            offset += count
         }
         val last = metrics.lastIndex
-        return last to (chapterPageCount(last) - 1).coerceAtLeast(0)
+        return last to (cachedPageCounts[last] - 1).coerceAtLeast(0)
     }
 
     fun progressPercent(chapterIndex: Int, pageInChapter: Int): Float {
@@ -126,7 +153,7 @@ class EpubBookPaginator(
 
     fun remainingWordsInChapter(chapterIndex: Int, pageInChapter: Int): Int {
         if (chapterIndex !in metrics.indices) return 0
-        val count = chapterPageCount(chapterIndex).coerceAtLeast(1)
+        val count = cachedPageCounts[chapterIndex].coerceAtLeast(1)
         val safePage = pageInChapter.coerceIn(0, count - 1)
         val remainingPages = (count - safePage - 1).coerceAtLeast(0)
         return ((remainingPages.toFloat() / count) * chapterWordCount(chapterIndex))
@@ -136,11 +163,29 @@ class EpubBookPaginator(
 
     fun remainingWordsInBook(chapterIndex: Int, pageInChapter: Int): Int {
         if (chapterIndex !in metrics.indices) return 0
-        var total = remainingWordsInChapter(chapterIndex, pageInChapter)
-        for (i in (chapterIndex + 1) until metrics.size) {
-            total += chapterWordCount(i)
+        val chapRemaining = remainingWordsInChapter(chapterIndex, pageInChapter)
+        val afterIdx = (chapterIndex + 1).coerceAtMost(metrics.size)
+        return (chapRemaining + (prefixWords[metrics.size] - prefixWords[afterIdx])).coerceAtLeast(0)
+    }
+
+    fun snapshot(chapterIndex: Int, pageInChapter: Int): PageMetricsSnapshot {
+        val total = totalBookPages()
+        val globalPage = toGlobalPageIndex(chapterIndex, pageInChapter)
+        val pct = (((globalPage + 1).toFloat() / total) * 100f).coerceIn(0f, 100f)
+        val chapRem = remainingWordsInChapter(chapterIndex, pageInChapter)
+        val afterIdx = if (chapterIndex in metrics.indices) {
+            (chapterIndex + 1).coerceAtMost(metrics.size)
+        } else {
+            metrics.size
         }
-        return total.coerceAtLeast(0)
+        val bookRem = (chapRem + (prefixWords[metrics.size] - prefixWords[afterIdx])).coerceAtLeast(0)
+        return PageMetricsSnapshot(
+            totalBookPages = total,
+            globalPageIndex = globalPage,
+            progressPercent = pct,
+            remainingWordsInChapter = chapRem,
+            remainingWordsInBook = bookRem
+        )
     }
 
     companion object {

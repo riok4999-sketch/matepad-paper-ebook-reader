@@ -102,4 +102,34 @@ class EpubBookPaginatorTest {
         val lastPage = paginator.chapterPageCount(1) - 1
         assertEquals(100f, paginator.progressPercent(chapterIndex = 1, pageInChapter = lastPage), 0.01f)
     }
+
+    @Test
+    fun snapshotMatchesIndividualMetricsBeforeAndAfterCalibrationAndReset() {
+        val metrics = listOf(
+            ChapterMetric(textChars = 200, wordCount = 30, imageCount = 0),
+            ChapterMetric(textChars = 4800, wordCount = 750, imageCount = 1),
+            ChapterMetric(textChars = 3200, wordCount = 500, imageCount = 0),
+            ChapterMetric(textChars = 0, wordCount = 0, imageCount = 1)
+        )
+        val paginator = EpubBookPaginator(metrics, initialFontSizeSp = 20, initialLineHeight = 1.6f, initialMarginPx = 28)
+
+        fun assertAllMatch() {
+            for (c in metrics.indices) {
+                for (p in 0 until paginator.chapterPageCount(c)) {
+                    val snap = paginator.snapshot(c, p)
+                    assertEquals(paginator.totalBookPages(), snap.totalBookPages)
+                    assertEquals(paginator.toGlobalPageIndex(c, p), snap.globalPageIndex)
+                    assertEquals(paginator.progressPercent(c, p), snap.progressPercent, 0.0001f)
+                    assertEquals(paginator.remainingWordsInChapter(c, p), snap.remainingWordsInChapter)
+                    assertEquals(paginator.remainingWordsInBook(c, p), snap.remainingWordsInBook)
+                }
+            }
+        }
+
+        assertAllMatch()
+        paginator.recordMeasuredChapter(chapterIndex = 1, actualPages = 7, actualWords = 780)
+        assertAllMatch()
+        paginator.resetMeasurements(fontSizeSp = 28, lineHeight = 1.8f, marginPx = 40)
+        assertAllMatch()
+    }
 }
